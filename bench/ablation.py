@@ -78,6 +78,19 @@ def parse_csv(path: Path) -> tuple[dict[str, str], list[dict[str, str]]]:
     return meta, rows
 
 
+# Optional exact-geometry override, set from --px-per-cm/--dist-cm in
+# main(). When set, degrees use atan(px/px_per_cm/dist) instead of the
+# CSV header's nominal linear px/deg.
+GEOM: tuple[float, float] | None = None
+
+
+def px_to_deg(px: float, pxdeg: float) -> float:
+    if GEOM is not None:
+        px_per_cm, dist_cm = GEOM
+        return math.degrees(math.atan((px / px_per_cm) / dist_cm))
+    return px / pxdeg
+
+
 def within_fixation_v_p99(rows: list[dict[str, str]], pxdeg: float) -> float | None:
     """Within-cell inter-sample velocity, p99 in deg/s.
 
@@ -102,7 +115,7 @@ def within_fixation_v_p99(rows: list[dict[str, str]], pxdeg: float) -> float | N
             dt_s = (t1 - t0) / 1000.0
             if dt_s <= 0:
                 continue
-            d_deg = math.hypot(x1 - x0, y1 - y0) / pxdeg
+            d_deg = px_to_deg(math.hypot(x1 - x0, y1 - y0), pxdeg)
             vs.append(d_deg / dt_s)
     if len(vs) < 10:
         return None
@@ -169,7 +182,10 @@ def load_run(path: Path) -> dict:
     meta, rows = parse_csv(path)
     pxdeg = float(meta.get("px_per_degree", "45"))
     cls = classify(path.stem)
-    mean_deg = float(meta.get("mean_error_deg", "nan"))
+    if GEOM is not None:
+        mean_deg = px_to_deg(float(meta["mean_error_px"]), pxdeg)
+    else:
+        mean_deg = float(meta.get("mean_error_deg", "nan"))
     inf_p95 = float(meta.get("inference_latency_p95_ms", "nan"))
     v_p99 = within_fixation_v_p99(rows, pxdeg)
     return {
@@ -293,7 +309,16 @@ def main() -> int:
                    help="Directory holding benchmark_facemesh_pursuit_abl-* CSVs.")
     p.add_argument("--out", type=Path, required=True,
                    help="Output PNG path for the 2-panel ablation figure.")
+    p.add_argument("--px-per-cm", type=float, default=None,
+                   help="Physical CSS-px per cm; with --dist-cm switches "
+                   "degrees to the exact formula atan(px/px_per_cm/dist).")
+    p.add_argument("--dist-cm", type=float, default=60.0,
+                   help="Viewing distance in cm (with --px-per-cm).")
     args = p.parse_args()
+
+    if args.px_per_cm is not None:
+        global GEOM
+        GEOM = (args.px_per_cm, args.dist_cm)
 
     runs = find_runs(args.baseline, args.abl_dir)
     if not runs:

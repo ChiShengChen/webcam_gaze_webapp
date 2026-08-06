@@ -52,10 +52,13 @@ const BLINK_EAR_THRESHOLD = 0.15;
 /**
  * Gaze listener — fires once per FaceMesh frame after the KRR is fitted.
  *
- * `captureTimeMs` is the rVFC `presentationTime` of the source frame, i.e.
- * the closest-available "when the camera produced this pixel" timestamp.
- * Downstream (GazeController → Benchmark) uses it to compute
- * capture-to-display latency by diffing against the next rAF.
+ * `captureTimeMs` is the source frame's rVFC `captureTime` (the camera
+ * capture timestamp the browser exposes for local getUserMedia streams)
+ * when available, falling back to `presentationTime` (compositor
+ * submission) on browsers that don't provide it. `captureClockSource`
+ * reports which one was actually used. Downstream (GazeController →
+ * Benchmark) uses it to compute capture-to-display latency by diffing
+ * against the next rAF.
  */
 type GazeListener = (x: number, y: number, captureTimeMs: number) => void;
 type FrameListener = (features: Features, timestamp: number) => void;
@@ -79,6 +82,11 @@ export class FaceMeshGazeEngine {
     private gazeListeners: GazeListener[] = [];
     private frameListeners: FrameListener[] = [];
     private loopHandle: number | null = null;
+    /** Which rVFC clock actually fed the run — see loop(). 'emitTime'
+     *  means no per-frame clock was available (rAF fallback) and latency
+     *  columns read ~0, matching the pre-fix behaviour. */
+    private clockSource: 'captureTime' | 'presentationTime' | 'emitTime' =
+        'emitTime';
 
     constructor(cfg: Partial<EngineConfig> = {}) {
         this.cfg = { ...DEFAULT, ...cfg };
@@ -90,10 +98,10 @@ export class FaceMeshGazeEngine {
             for (const l of this.frameListeners) l(feats, r.timestamp);
             if (this.krr.isFitted) {
                 const p = this.krr.predict(feats.vector);
-                // r.timestamp is the rVFC `presentationTime` of the source
-                // frame — the best-available "when did the camera capture
-                // this" timestamp. Forwarded so downstream can measure
-                // capture-to-display latency.
+                // r.timestamp is the source frame's capture clock (rVFC
+                // captureTime when the browser provides it, else
+                // presentationTime — see loop()). Forwarded so downstream
+                // can measure capture-to-display latency.
                 for (const l of this.gazeListeners) l(p.x, p.y, r.timestamp);
             }
         });
@@ -230,6 +238,15 @@ export class FaceMeshGazeEngine {
         return this.krr.isFitted;
     }
 
+    /** Which per-frame clock the engine is actually using as the capture
+     *  reference. Embedded in benchmark exports so a run records whether
+     *  its latency figures are camera-capture-referenced ('captureTime')
+     *  or compositor-presentation-referenced ('presentationTime', a lower
+     *  bound on true capture latency). */
+    get captureClockSource(): 'captureTime' | 'presentationTime' | 'emitTime' {
+        return this.clockSource;
+    }
+
     get sampleCount(): number {
         return this.calibSamples.length;
     }
@@ -249,32 +266,52 @@ export class FaceMeshGazeEngine {
     // --- Internals ---
 
     /**
-     * Frame loop. `presentationTime` (from the previous rVFC) is the source
+     * Frame loop. `captureTimeMs` (from the previous rVFC) is the source
      * frame's capture clock — we forward it to `fm.process()` so the
      * landmarks result is paired with the right capture time and
      * downstream consumers (benchmark) can compute true inference latency.
      *
+     * Clock preference: rVFC `metadata.captureTime` is the camera capture
+     * timestamp for local getUserMedia streams (WebRTC-sourced frames) and
+     * is the correct zero point for capture-referenced latency. Browsers
+     * that omit it fall back to `presentationTime` (when the compositor
+     * received the frame), which makes the measured latency a lower bound
+     * on true capture-to-X latency. `captureClockSource` records which
+     * clock actually fed the run so the benchmark can report it.
+     *
      * The first loop() call comes from start() before any rVFC has fired,
      * so the initial capture time is null. After that every loop() is
      * invoked from inside the rVFC callback with the just-arrived frame's
-     * presentationTime.
+     * timestamp.
      */
-    private loop = (presentationTimeMs: number | null = null): void => {
+    private loop = (captureTimeMs: number | null = null): void => {
         if (!this.running || !this.video) return;
-        void this.fm.process(this.video, presentationTimeMs ?? undefined);
+        void this.fm.process(this.video, captureTimeMs ?? undefined);
         // requestVideoFrameCallback is ideal (runs exactly once per decoded
         // frame, skips duplicates), but is unavailable on older Safari. Fall
         // back to rAF there.
         const rVFC = (this.video as HTMLVideoElement & {
             requestVideoFrameCallback?: (
-                cb: (now: number, metadata: { presentationTime?: number }) => void,
+                cb: (
+                    now: number,
+                    metadata: { captureTime?: number; presentationTime?: number },
+                ) => void,
             ) => number;
         }).requestVideoFrameCallback;
         if (rVFC) {
             this.loopHandle = rVFC.call(this.video, (_now, metadata) => {
-                this.loop(metadata?.presentationTime ?? null);
+                if (metadata?.captureTime != null) {
+                    this.clockSource = 'captureTime';
+                    this.loop(metadata.captureTime);
+                } else if (metadata?.presentationTime != null) {
+                    this.clockSource = 'presentationTime';
+                    this.loop(metadata.presentationTime);
+                } else {
+                    this.loop(null);
+                }
             });
         } else {
+            this.clockSource = 'emitTime';
             this.loopHandle = requestAnimationFrame(() => this.loop());
         }
     };

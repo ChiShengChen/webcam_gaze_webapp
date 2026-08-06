@@ -76,6 +76,8 @@ def collect_offsets(
     path: Path,
     row_range: tuple[int, int],
     col_range: tuple[int, int],
+    px_per_cm: float | None = None,
+    dist_cm: float = 60.0,
 ) -> tuple[np.ndarray, np.ndarray, float, str]:
     """Returns (dx_deg, dy_deg, pxdeg, label).
 
@@ -84,6 +86,15 @@ def collect_offsets(
     """
     meta, rows = parse_csv(path)
     pxdeg = float(meta.get("px_per_degree", "45"))
+    # Exact visual-angle conversion when the physical geometry is given,
+    # else the CSV header's nominal linear px/deg (signed, so it works
+    # for per-axis offsets).
+    if px_per_cm is not None:
+        def to_deg(px: float) -> float:
+            return math.degrees(math.atan((px / px_per_cm) / dist_cm))
+    else:
+        def to_deg(px: float) -> float:
+            return px / pxdeg
     rmin, rmax = row_range
     cmin, cmax = col_range
     dx_list: list[float] = []
@@ -100,8 +111,8 @@ def collect_offsets(
             gy = float(r["gaze_y"])
         except (KeyError, ValueError):
             continue
-        dx_list.append((gx - tx) / pxdeg)
-        dy_list.append((gy - ty) / pxdeg)
+        dx_list.append(to_deg(gx - tx))
+        dy_list.append(to_deg(gy - ty))
     stem = path.stem.replace("benchmark_", "", 1)
     if stem.startswith("webgazer"):
         label = "WebGazer"
@@ -190,6 +201,11 @@ def main() -> int:
                    help="Inclusive col range (e.g., '6-10'). Default 6-10.")
     p.add_argument("--axis-deg", type=float, default=20.0,
                    help="Half-extent of each axis in degrees. Default 20.")
+    p.add_argument("--px-per-cm", type=float, default=None,
+                   help="Physical CSS-px per cm; with --dist-cm switches "
+                   "degrees to the exact formula atan(px/px_per_cm/dist).")
+    p.add_argument("--dist-cm", type=float, default=60.0,
+                   help="Viewing distance in cm (with --px-per-cm).")
     p.add_argument("--out", type=Path, required=True,
                    help="Output PNG path.")
     args = p.parse_args()
@@ -199,7 +215,9 @@ def main() -> int:
 
     panels: list[tuple[np.ndarray, np.ndarray, str]] = []
     for f in args.files:
-        dx, dy, _, label = collect_offsets(f, (rmin, rmax), (cmin, cmax))
+        dx, dy, _, label = collect_offsets(
+            f, (rmin, rmax), (cmin, cmax),
+            px_per_cm=args.px_per_cm, dist_cm=args.dist_cm)
         if len(dx) == 0:
             print(f"warning: {f} has no samples in cells "
                   f"rows {rmin}-{rmax} cols {cmin}-{cmax}; skipping",

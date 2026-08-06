@@ -101,22 +101,28 @@ const useCoach = useFaceMesh && urlParams.get('coach') !== '0';
 // so re-calibration doesn't stack listeners.
 if (facemeshEngine) {
     facemeshEngine.onGaze((x, y, captureTimeMs) => {
-        // Engine surfaces the rVFC presentationTime so the controller +
-        // benchmark can compute true capture-to-display latency.
+        // Engine surfaces the source frame's capture clock (rVFC
+        // captureTime, falling back to presentationTime) so the controller
+        // + benchmark can compute true capture-to-display latency.
         gazeController.push(x, y, performance.now(), captureTimeMs);
     });
 }
 
 // WebGazer's API doesn't expose a per-frame capture clock, so we run our
 // own requestVideoFrameCallback loop on its internal <video> and use the
-// most-recently-presented frame's presentationTime as the capture time
-// when a gaze sample emits. The pairing isn't exact (WebGazer's internal
-// queue depth is opaque, so the real source frame may be one or two
-// frames older), but it bounds inference latency from below — far better
-// than reporting 0 ms. rVFC is unavailable on older Safari; callers fall
-// back to performance.now() there and the inference-latency column reads
-// ~0, matching the pre-fix behaviour.
+// most recent frame's clock as the capture time when a gaze sample emits.
+// Clock preference matches FaceMeshGazeEngine: rVFC captureTime (true
+// camera capture timestamp for local getUserMedia streams) when the
+// browser provides it, else presentationTime (compositor submission).
+// The pairing isn't exact either way (WebGazer's internal queue depth is
+// opaque, so the real source frame may be one or two frames older), but
+// it bounds inference latency from below — far better than reporting
+// 0 ms. rVFC is unavailable on older Safari; callers fall back to
+// performance.now() there and the inference-latency column reads ~0,
+// matching the pre-fix behaviour.
 let latestWebgazerFrameTimeMs: number | null = null;
+let webgazerClockSource: 'captureTime' | 'presentationTime' | 'emitTime' =
+    'emitTime';
 function startWebgazerCaptureClock(): void {
     const video = document.getElementById(
         'webgazerVideoFeed',
@@ -124,16 +130,23 @@ function startWebgazerCaptureClock(): void {
     if (!video) return;
     const rVFC = (video as HTMLVideoElement & {
         requestVideoFrameCallback?: (
-            cb: (now: number, metadata: { presentationTime?: number }) => void,
+            cb: (
+                now: number,
+                metadata: { captureTime?: number; presentationTime?: number },
+            ) => void,
         ) => number;
     }).requestVideoFrameCallback;
     if (!rVFC) return;
     const tick = (
         _now: number,
-        metadata: { presentationTime?: number },
+        metadata: { captureTime?: number; presentationTime?: number },
     ): void => {
-        if (metadata?.presentationTime != null) {
+        if (metadata?.captureTime != null) {
+            latestWebgazerFrameTimeMs = metadata.captureTime;
+            webgazerClockSource = 'captureTime';
+        } else if (metadata?.presentationTime != null) {
             latestWebgazerFrameTimeMs = metadata.presentationTime;
+            webgazerClockSource = 'presentationTime';
         }
         rVFC.call(video, tick);
     };
@@ -205,12 +218,14 @@ function recordCalibrationSample(x: number, y: number): boolean {
     webgazer.recordScreenPosition(x, y, 'click');
     return true; // WebGazer has no acceptance signal; treat every click as a sample.
 }
-// Rough conversion for degree-of-visual-angle readouts. Default 45 px/deg
-// matches a ~14" laptop at arm's length; tune via `?pxperdeg=N` if you
-// know your geometry (e.g. measure 1 cm at viewing distance → divide by
-// tan(1°) ≈ 0.0175 to get px/deg).
+// Rough conversion for degree-of-visual-angle readouts. Default 65 px/deg
+// matches the paper's collection rig: a 14" MacBook Pro whose 30.24 cm
+// panel spans 1890 CSS px (1512-pt scaled desktop at 80% browser zoom)
+// viewed at 60 cm → 62.5 px/cm x tan(1°) x 60 cm ≈ 65.5 px/deg. Tune via
+// `?pxperdeg=N` if you know your geometry (px-per-cm x viewing-distance-cm
+// x tan(1°) ≈ 0.0175).
 const pxPerDegreeRaw = Number(urlParams.get('pxperdeg'));
-const pxPerDegree = Number.isFinite(pxPerDegreeRaw) && pxPerDegreeRaw > 0 ? pxPerDegreeRaw : 45;
+const pxPerDegree = Number.isFinite(pxPerDegreeRaw) && pxPerDegreeRaw > 0 ? pxPerDegreeRaw : 65;
 
 // Benchmark grid + dwell can be shrunk for faster iteration.
 //   ?fast=1     -> 4x8 grid, 1.5 s dwell (~48 s total vs ~6.4 min default)
@@ -306,6 +321,10 @@ const benchmark = new Benchmark(gazeController, {
     // Surface KRR fit internals in the summary panel (FaceMesh mode only;
     // WebGazer fits are internal to that library and we can't inspect).
     getFitDiagnostics: () => facemeshEngine?.fitDiagnostics ?? '',
+    // Record which rVFC clock fed capture_time so every exported run is
+    // self-describing about its latency reference point.
+    getCaptureClockSource: () =>
+        facemeshEngine?.captureClockSource ?? webgazerClockSource,
 });
 
 window.onload = function() {
@@ -668,8 +687,9 @@ window.onload = function() {
 
         webgazer.setGazeListener((data, _elapsedTime) => {
             if (data == null) return;
-            // captureTime ≈ most recent rVFC presentationTime; see
-            // startWebgazerCaptureClock for the approximation contract.
+            // captureTime ≈ most recent rVFC frame clock (captureTime,
+            // else presentationTime); see startWebgazerCaptureClock for
+            // the approximation contract.
             const captureTime = latestWebgazerFrameTimeMs ?? performance.now();
             gazeController.push(data.x, data.y, performance.now(), captureTime);
             if (data.eyeFeatures) {

@@ -67,18 +67,24 @@ export interface OverallStats {
      *  > 200 ms (tracking-loss heuristic). 0 % is ideal. */
     trackingLossPct: number;
     /** Inference latency = emit_time − capture_time (ms), per-sample
-     *  median and p95. FaceMesh sources capture_time from rVFC
-     *  presentationTime via a per-frame queue (exact pairing). WebGazer
+     *  median and p95. FaceMesh sources capture_time from the rVFC frame
+     *  clock via a per-frame queue (exact pairing). WebGazer
      *  approximates: a parallel rVFC loop on its <video> element tracks
-     *  the most recently presented frame, and gaze samples use that
-     *  presentationTime as capture_time. WebGazer's internal queue depth
-     *  is opaque, so the real source frame may be one or two frames
-     *  older — the reported number is a lower bound on the engine's true
-     *  inference time. On browsers without rVFC support (older Safari)
-     *  both engines fall back to capture_time = emit_time and the column
-     *  reads ~0. */
+     *  the most recent frame's clock, and gaze samples use that as
+     *  capture_time. WebGazer's internal queue depth is opaque, so the
+     *  real source frame may be one or two frames older — the reported
+     *  number is a lower bound on the engine's true inference time. On
+     *  browsers without rVFC support (older Safari) both engines fall
+     *  back to capture_time = emit_time and the column reads ~0. */
     inferenceLatencyMedianMs: number;
     inferenceLatencyP95Ms: number;
+    /** Which rVFC clock served as capture_time for this run:
+     *  'captureTime' = the browser's camera-capture timestamp for local
+     *  getUserMedia streams (true capture reference); 'presentationTime'
+     *  = compositor submission time (latency figures are then a lower
+     *  bound on capture-referenced latency); 'emitTime' = no per-frame
+     *  clock (rVFC unavailable), latency columns read ~0. */
+    captureClockSource: string;
     /** Full capture-to-display latency = paint_time − capture_time (ms),
      *  per-sample median and p95. Includes inference + controller filter
      *  + DOM update + browser composite. Same capture_time source as
@@ -103,6 +109,8 @@ export interface RuntimeStats {
     inferenceLatencyMs: number[];
     /** Per-sample pipeline latency (ms) — paint_time minus capture_time. */
     pipelineLatencyMs: number[];
+    /** Which rVFC clock served as capture_time — see OverallStats. */
+    captureClockSource: string;
 }
 
 function median(values: number[]): number {
@@ -192,6 +200,7 @@ export function computeCellStats(
         trackingLossPct,
         inferenceLatencyMedianMs: median(runtime.inferenceLatencyMs),
         inferenceLatencyP95Ms: percentile(runtime.inferenceLatencyMs, 95),
+        captureClockSource: runtime.captureClockSource,
         pipelineLatencyMedianMs: median(runtime.pipelineLatencyMs),
         pipelineLatencyP95Ms: percentile(runtime.pipelineLatencyMs, 95),
     };
@@ -274,6 +283,7 @@ export function buildCsv(
         `# tracking_loss_pct,${overall.trackingLossPct.toFixed(2)}`,
         `# inference_latency_median_ms,${overall.inferenceLatencyMedianMs.toFixed(2)}`,
         `# inference_latency_p95_ms,${overall.inferenceLatencyP95Ms.toFixed(2)}`,
+        `# capture_clock_source,${overall.captureClockSource}`,
         `# pipeline_latency_median_ms,${overall.pipelineLatencyMedianMs.toFixed(2)}`,
         `# pipeline_latency_p95_ms,${overall.pipelineLatencyP95Ms.toFixed(2)}`,
     ].join('\n');
