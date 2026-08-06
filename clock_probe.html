@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>rVFC clock probe — captureTime vs presentationTime</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+  h1 { font-size: 1.2rem; }
+  button { font-size: 1rem; padding: .5rem 1.2rem; cursor: pointer; }
+  table { border-collapse: collapse; margin: 1rem 0; font-variant-numeric: tabular-nums; }
+  td, th { border: 1px solid #ccc; padding: .3rem .8rem; text-align: right; }
+  th { background: #f2f2f2; }
+  #status { color: #555; }
+  .warn { color: #b00; font-weight: 600; }
+  code { background: #f2f2f2; padding: .1em .3em; }
+</style>
+</head>
+<body>
+<h1>rVFC clock probe — <code>presentationTime − captureTime</code></h1>
+<p>Quantifies how far the compositor-presentation clock lags the camera-capture
+clock on this rig, i.e. by how much the paper's presentationTime-fallback
+latencies are understated. Runs the camera for 30&nbsp;s (~900 frames at
+30&nbsp;Hz); no gaze or calibration involved — just sit anywhere.</p>
+<p><button id="go">Start 30 s probe</button> <span id="status"></span></p>
+<div id="result"></div>
+<script>
+const DURATION_MS = 30_000;
+const rows = [];  // [captureTime, presentationTime, expectedDisplayTime, now, processingDuration, presentedFrames]
+
+function pct(sorted, p) {
+  if (!sorted.length) return NaN;
+  return sorted[Math.min(sorted.length - 1, Math.round(p / 100 * (sorted.length - 1)))];
+}
+function stats(vals) {
+  const s = [...vals].sort((a, b) => a - b);
+  return { p50: pct(s, 50), p95: pct(s, 95), min: s[0], max: s[s.length - 1], n: s.length };
+}
+function fmt(v) { return Number.isFinite(v) ? v.toFixed(2) : '—'; }
+
+document.getElementById('go').onclick = async () => {
+  const status = document.getElementById('status');
+  const result = document.getElementById('result');
+  rows.length = 0;
+  result.innerHTML = '';
+  status.textContent = 'opening camera…';
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+    audio: false,
+  });
+  const video = document.createElement('video');
+  video.playsInline = true; video.muted = true; video.autoplay = true;
+  video.srcObject = stream;
+  video.style.cssText = 'position:fixed;left:-9999px;width:320px';
+  document.body.appendChild(video);
+  await video.play();
+
+  if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) {
+    status.innerHTML = '<span class="warn">requestVideoFrameCallback unsupported in this browser.</span>';
+    stream.getTracks().forEach(t => t.stop());
+    return;
+  }
+
+  const t0 = performance.now();
+  const tick = (_now, m) => {
+    rows.push([m.captureTime, m.presentationTime, m.expectedDisplayTime,
+               performance.now(), m.processingDuration, m.presentedFrames]);
+    if (performance.now() - t0 < DURATION_MS) {
+      video.requestVideoFrameCallback(tick);
+      status.textContent = `recording… ${rows.length} frames`;
+    } else {
+      stream.getTracks().forEach(t => t.stop());
+      video.remove();
+      report();
+    }
+  };
+  video.requestVideoFrameCallback(tick);
+
+  function report() {
+    const withCapture = rows.filter(r => r[0] != null);
+    if (!withCapture.length) {
+      status.innerHTML = '<span class="warn">metadata.captureTime was never provided — ' +
+        'this browser/stream combination cannot serve the capture clock.</span>';
+      return;
+    }
+    const delta = stats(withCapture.map(r => r[1] - r[0]));           // presentation − capture
+    const disp  = stats(withCapture.filter(r => r[2] != null).map(r => r[2] - r[1])); // expectedDisplay − presentation
+    const proc  = stats(withCapture.filter(r => r[4] != null).map(r => r[4] * 1000)); // s → ms
+    const durS  = (rows[rows.length - 1][3] - rows[0][3]) / 1000;
+    const first = rows[0][5], last = rows[rows.length - 1][5];
+    const dropped = (last - first + 1) - rows.length;
+    status.textContent = 'done.';
+    result.innerHTML = `
+      <table>
+        <tr><th></th><th>p50 (ms)</th><th>p95 (ms)</th><th>min</th><th>max</th><th>n</th></tr>
+        <tr><td style="text-align:left">presentationTime − captureTime</td>
+          <td><b>${fmt(delta.p50)}</b></td><td>${fmt(delta.p95)}</td>
+          <td>${fmt(delta.min)}</td><td>${fmt(delta.max)}</td><td>${delta.n}</td></tr>
+        <tr><td style="text-align:left">expectedDisplayTime − presentationTime</td>
+          <td>${fmt(disp.p50)}</td><td>${fmt(disp.p95)}</td>
+          <td>${fmt(disp.min)}</td><td>${fmt(disp.max)}</td><td>${disp.n}</td></tr>
+        <tr><td style="text-align:left">processingDuration</td>
+          <td>${fmt(proc.p50)}</td><td>${fmt(proc.p95)}</td>
+          <td>${fmt(proc.min)}</td><td>${fmt(proc.max)}</td><td>${proc.n}</td></tr>
+      </table>
+      <p>${rows.length} callbacks over ${durS.toFixed(1)} s (${(rows.length / durS).toFixed(1)} Hz);
+         captureTime present on ${withCapture.length}/${rows.length} frames;
+         ${dropped} frame(s) presented without a callback.</p>
+      <p><button id="dl">Download per-frame CSV</button></p>`;
+    document.getElementById('dl').onclick = () => {
+      const header = '# clock_probe_run_at,' + new Date().toISOString() + '\n' +
+        '# ua,' + navigator.userAgent.replaceAll(',', ';') + '\n' +
+        'capture_time_ms,presentation_time_ms,expected_display_time_ms,callback_now_ms,processing_duration_ms,presented_frames\n';
+      const body = rows.map(r =>
+        [r[0], r[1], r[2], r[3], r[4] != null ? r[4] * 1000 : '', r[5]]
+          .map(v => v == null ? '' : (typeof v === 'number' ? v.toFixed(3) : v)).join(',')
+      ).join('\n');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([header + body], { type: 'text/csv' }));
+      a.download = 'clock_probe_' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
+      a.click();
+    };
+  }
+};
+</script>
+</body>
+</html>
