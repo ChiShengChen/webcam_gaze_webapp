@@ -49,6 +49,12 @@ export interface BenchmarkConfig {
      *  the summary panel alongside the gazemap. Lets the user inspect
      *  calibration internals without opening DevTools mid-run. */
     getFitDiagnostics?: () => string;
+    /** Which per-frame clock the active engine used as its capture
+     *  reference ('captureTime' | 'presentationTime' | 'emitTime').
+     *  Embedded into the exported stats so every run records whether its
+     *  latency figures are camera-capture-referenced or only
+     *  compositor-presentation-referenced (a lower bound). */
+    getCaptureClockSource?: () => string;
     /** Ignore samples for the first N ms of each cell so the saccade
      *  into the new target does not pollute the fixation statistics. */
     warmupMs: number;
@@ -386,10 +392,14 @@ export class Benchmark {
      * rAF-driven loop that closes out pipeline-latency measurements.
      *
      * Every onSnapped event pushes its capture time onto pendingCaptureTimes.
-     * The next paint drains the queue and computes `paint - capture` for
-     * each entry. This includes inference + filtering + DOM update + browser
-     * composite — i.e. the full capture-to-display latency reviewers want
-     * to see in §4.4.
+     * The next rAF drains the queue and computes `t_rAF - capture` for each
+     * entry. This includes inference + filtering + DOM update up to the
+     * start of the rendering pass. NOTE: rAF fires BEFORE layout, paint and
+     * compositor submission, so this is a lower bound on user-visible
+     * (photon) latency, not a measured capture-to-paint time — actual
+     * display adds compositing plus up to one display refresh. The paper
+     * reports this as "capture-to-handoff"; a true photon measurement
+     * would need an external camera or an expected-display approximation.
      *
      * **Time-source note**: rAF's callback argument is the *vsync timestamp*
      * (start-of-frame), which can be EARLIER than events processed later in
@@ -438,6 +448,8 @@ export class Benchmark {
                 trackingLossMs: this.trackingLossMs,
                 inferenceLatencyMs: this.inferenceLatencyMs,
                 pipelineLatencyMs: this.pipelineLatencyMs,
+                captureClockSource:
+                    this.cfg.getCaptureClockSource?.() ?? 'unknown',
             }
         );
         const result: BenchmarkResult = {

@@ -78,7 +78,13 @@ def infer_label(stem: str) -> str:
     return f"{engine} / {task}"
 
 
-def make_heatmap(path: Path, vmax: float | None, out_dir: Path) -> Path:
+def make_heatmap(
+    path: Path,
+    vmax: float | None,
+    out_dir: Path,
+    px_per_cm: float | None = None,
+    dist_cm: float = 60.0,
+) -> Path:
     meta, rows = parse_csv(path)
     if not rows:
         raise RuntimeError(f"{path}: no samples")
@@ -92,6 +98,16 @@ def make_heatmap(path: Path, vmax: float | None, out_dir: Path) -> Path:
     except (ValueError, AttributeError):
         raise RuntimeError(f"{path}: can't parse grid header '{grid}'")
     pxdeg = float(meta.get("px_per_degree", "45"))
+
+    # Degree conversion: exact visual-angle formula when the physical
+    # geometry is given (--px-per-cm/--dist-cm), else the CSV header's
+    # nominal linear px/deg.
+    if px_per_cm is not None:
+        def to_deg(px):
+            return np.degrees(np.arctan((px / px_per_cm) / dist_cm))
+    else:
+        def to_deg(px):
+            return px / pxdeg
 
     # Per-cell mean error matrix (degrees).
     err_sum = np.zeros((n_rows, cols))
@@ -108,7 +124,7 @@ def make_heatmap(path: Path, vmax: float | None, out_dir: Path) -> Path:
             err_n[row, col] += 1
     with np.errstate(divide="ignore", invalid="ignore"):
         mean_px = np.where(err_n > 0, err_sum / err_n, np.nan)
-    mean_deg = mean_px / pxdeg
+    mean_deg = to_deg(mean_px)
 
     # Render.
     cell_w = max(8.0, cols * 0.7)
@@ -150,8 +166,14 @@ def make_heatmap(path: Path, vmax: float | None, out_dir: Path) -> Path:
     ax.set_ylabel("cell row (0 = top)")
     label = infer_label(path.stem)
     run_at = meta.get("benchmark_run_at", "?")
-    mean_deg_header = meta.get("mean_error_deg", "?")
-    median_deg_header = meta.get("median_error_deg", "?")
+    if px_per_cm is not None:
+        # Recompute overall stats under the corrected geometry — the
+        # header's *_deg values carry the nominal px/deg of the run.
+        mean_deg_header = f"{to_deg(float(meta['mean_error_px'])):.2f}"
+        median_deg_header = f"{to_deg(float(meta['median_error_px'])):.2f}"
+    else:
+        mean_deg_header = meta.get("mean_error_deg", "?")
+        median_deg_header = meta.get("median_error_deg", "?")
     ax.set_title(
         f"{label}  —  mean error per cell (°)\n"
         f"grid {cols}×{n_rows}   overall mean {mean_deg_header}°   "
@@ -184,10 +206,22 @@ def main() -> int:
         default=None,
         help="Where to write PNGs (default: alongside each CSV).",
     )
+    p.add_argument(
+        "--px-per-cm",
+        type=float,
+        default=None,
+        help="Physical CSS-px per cm of the collection display. When "
+        "given (with --dist-cm), degrees use the exact formula "
+        "atan(px/px_per_cm/dist) instead of the CSV header's nominal "
+        "linear px/deg.",
+    )
+    p.add_argument("--dist-cm", type=float, default=60.0,
+                   help="Viewing distance in cm (with --px-per-cm).")
     args = p.parse_args()
     for path in args.files:
         out_dir = args.out_dir or path.parent
-        out = make_heatmap(path, args.vmax, out_dir)
+        out = make_heatmap(path, args.vmax, out_dir,
+                           px_per_cm=args.px_per_cm, dist_cm=args.dist_cm)
         print(f"wrote {out}")
     return 0
 
